@@ -22,6 +22,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **"Both" mode is now two labeled channels** — instead of mixing mic + system into one track, the microphone ("You") and incoming system audio ("Them") are captured and transcribed **separately**, then injected as a labeled `You:` / `Them:` transcript. The mic track still flows through the full dictation pipeline; the incoming track is decoded with a lightweight pass. A window where only the other party speaks is still captured.
 
 ### Fixed
+- **Soniox network resilience** — the cloud transcriber previously failed a request outright (with a raw traceback) on any transient network blip. Uploads now retry up to 3 times with backoff, use explicit connect/read timeouts, and surface a clean message instead of a stack trace; HTTP 401/403 point at the API key.
+- **Recording saved on upload failure** — when a Soniox upload can't go through after all retries (or returns an error status), the recording is written to `%LOCALAPPDATA%\VoiceFlow\failed_uploads\recording_<timestamp>.wav` and the path is included in the error, so spoken audio is never lost.
+- **Hotkey crash on nameless key events** — some keyboard events (certain media/consumer-control or synthetic keys) arrive with `event.name == None`, raising `AttributeError: 'NoneType' object has no attribute 'lower'` on every such keypress. `_normalize_key_name` now guards against a missing name.
 - **System-audio loopback crash-loop** — the loopback capture thread previously retried a failing open once per second forever and captured nothing. Capture now gives up after 3 attempts, degrades to mic-only, and surfaces a clear reason; re-selecting a system source retries fresh. Mic RMS is logged even when the system track is empty.
 
 ### Fixed

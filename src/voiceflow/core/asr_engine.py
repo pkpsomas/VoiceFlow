@@ -758,6 +758,28 @@ class SonioxBackend(ASRBackend):
             w.writeframes(pcm.tobytes())
         return buf.getvalue()
 
+    def _save_failed_audio(self, audio: np.ndarray) -> Optional[str]:
+        """Persist a recording to disk when upload ultimately fails, so the
+        audio isn't lost. Returns the saved path, or None if saving failed."""
+        try:
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            out_dir = os.path.join(base, "VoiceFlow", "failed_uploads")
+            os.makedirs(out_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            path = os.path.join(out_dir, f"recording_{stamp}.wav")
+            with open(path, "wb") as f:
+                f.write(self._wav_bytes(audio))
+            return path
+        except Exception as exc:  # never let saving mask the original error
+            logger.warning(f"Could not save failed-upload recording: {exc}")
+            return None
+
+    # Transient network conditions worth retrying (connect/read timeouts,
+    # dropped connections). Soniox calls go over the public internet, so a
+    # single blip must not surface as a hard "error" to the user.
+    MAX_ATTEMPTS = 3
+    RETRY_BACKOFF = 2.0  # seconds, multiplied by attempt index
+
     def transcribe(self, audio: np.ndarray, initial_prompt: Optional[str] = None, beam_size_override: Optional[int] = None, vad_filter_override: Optional[bool] = None) -> TranscriptionResult:
         if not self.is_loaded():
             self.load()
@@ -768,10 +790,63 @@ class SonioxBackend(ASRBackend):
         audio_duration = len(audio) / self.sample_rate
         langs = normalize_language_codes(getattr(self.config, "task_languages", ["en"]))
 
+        # Generous, explicit timeouts: a short-ish connect (fail fast, then
+        # retry) with a longer read/write for larger uploads.
+        timeout = httpx.Timeout(connect=15.0, read=90.0, write=90.0, pool=30.0)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                text, language = self._transcribe_once(
+                    httpx, audio, langs, timeout, audio_duration
+                )
+                processing_time = time.time() - start_time
+                print(f"[ASR] Soniox: {audio_duration:.1f}s audio in {processing_time:.1f}s (hints: {langs})")
+                return TranscriptionResult(
+                    text=text,
+                    segments=[],
+                    language=language,
+                    duration=audio_duration,
+                    processing_time=processing_time,
+                )
+            except (httpx.TransportError, TimeoutError) as exc:
+                # Transient: connect/read timeout, dropped connection, etc.
+                last_exc = exc
+                if attempt < self.MAX_ATTEMPTS:
+                    delay = self.RETRY_BACKOFF * attempt
+                    print(f"[ASR] Soniox network issue (attempt {attempt}/{self.MAX_ATTEMPTS}), retrying in {delay:.0f}s: {type(exc).__name__}")
+                    time.sleep(delay)
+                    continue
+            except httpx.HTTPStatusError as exc:
+                # Server returned an error status — don't hammer it. Surface a
+                # clean message rather than a raw traceback.
+                code = exc.response.status_code
+                saved_path = self._save_failed_audio(audio)
+                if saved_path:
+                    print(f"[ASR] Soniox upload failed (HTTP {code}) - recording saved to: {saved_path}")
+                location = f" Recording saved to: {saved_path}" if saved_path else ""
+                raise RuntimeError(
+                    f"Soniox API returned HTTP {code}. "
+                    + ("Check SONIOX_API_KEY." if code in (401, 403) else "Try again shortly.")
+                    + location
+                ) from exc
+
+        saved_path = self._save_failed_audio(audio)
+        if saved_path:
+            print(f"[ASR] Soniox upload failed - recording saved to: {saved_path}")
+        location = f" Recording saved to: {saved_path}" if saved_path else ""
+        raise RuntimeError(
+            "Soniox could not be reached after "
+            f"{self.MAX_ATTEMPTS} attempts (check your internet connection). "
+            f"Last error: {type(last_exc).__name__ if last_exc else 'unknown'}.{location}"
+        ) from last_exc
+
+    def _transcribe_once(self, httpx, audio, langs, timeout, audio_duration):
+        """One full upload → transcribe → fetch → cleanup cycle."""
         headers = {"Authorization": f"Bearer {self._api_key}"}
         file_id = None
         transcription_id = None
-        with httpx.Client(base_url=self.BASE_URL, headers=headers, timeout=30.0) as client:
+        with httpx.Client(base_url=self.BASE_URL, headers=headers, timeout=timeout) as client:
             try:
                 resp = client.post(
                     "/v1/files",
@@ -822,6 +897,7 @@ class SonioxBackend(ASRBackend):
                     if token_lang:
                         lang_counts[token_lang] = lang_counts.get(token_lang, 0) + 1
                 language = max(lang_counts, key=lang_counts.get) if lang_counts else (langs[0] if langs else "en")
+                return text, language
             finally:
                 # Don't leave audio or transcripts on the service.
                 for path in (
@@ -833,16 +909,6 @@ class SonioxBackend(ASRBackend):
                             client.delete(path)
                         except Exception:
                             pass
-
-        processing_time = time.time() - start_time
-        print(f"[ASR] Soniox: {audio_duration:.1f}s audio in {processing_time:.1f}s (hints: {langs})")
-        return TranscriptionResult(
-            text=text,
-            segments=[],
-            language=language,
-            duration=audio_duration,
-            processing_time=processing_time,
-        )
 
 
 class WhisperXBackend(ASRBackend):

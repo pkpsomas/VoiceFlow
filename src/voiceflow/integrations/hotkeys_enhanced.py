@@ -117,8 +117,13 @@ class EnhancedPTTHotkeyListener:
                 pass
             self._poll_stop.wait(0.03)
 
-    def _normalize_key_name(self, key_name: str) -> str:
+    def _normalize_key_name(self, key_name: Optional[str]) -> str:
         """Normalize key names for consistent tracking"""
+        # Some keyboard events (e.g. certain media/consumer-control or
+        # synthetic keys) arrive with event.name == None; guard against it
+        # so the event handler doesn't raise on every such keypress.
+        if not key_name:
+            return ""
         key_lower = key_name.lower()
         # Normalize modifier keys
         if 'ctrl' in key_lower:
