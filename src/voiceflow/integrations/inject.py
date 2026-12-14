@@ -433,8 +433,50 @@ class ClipboardInjector:
         if not self._target_hwnd:
             return
         try:
-            ctypes.windll.user32.SetForegroundWindow(int(self._target_hwnd))
-            time.sleep(0.01)
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = int(self._target_hwnd)
+
+            # Restore the window first if it was minimized, otherwise
+            # SetForegroundWindow brings up a minimized (invisible) window.
+            SW_RESTORE = 9
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+            except Exception:
+                pass
+
+            # A bare SetForegroundWindow is blocked by Windows' foreground lock
+            # when the caller is not itself the foreground process (the common
+            # case here — the overlay/tray or the spoken-into app has focus, and
+            # VoiceFlow runs un-elevated). Attaching our input queue to both the
+            # current foreground thread and the target thread lifts that lock so
+            # the focus change actually takes effect, which is what lets the
+            # paste land in the target app instead of falling back to clipboard.
+            fg = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+            fg_tid = user32.GetWindowThreadProcessId(int(fg), None) if fg else 0
+
+            attached: list = []
+            try:
+                for tid in (fg_tid, target_tid):
+                    if tid and tid != cur_tid and tid not in attached:
+                        if user32.AttachThreadInput(cur_tid, tid, True):
+                            attached.append(tid)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+                try:
+                    user32.SetFocus(hwnd)
+                except Exception:
+                    pass
+            finally:
+                for tid in attached:
+                    try:
+                        user32.AttachThreadInput(cur_tid, tid, False)
+                    except Exception:
+                        pass
+            time.sleep(0.02)
         except Exception:
             pass
 

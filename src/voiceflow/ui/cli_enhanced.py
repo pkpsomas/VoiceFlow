@@ -2222,6 +2222,33 @@ class EnhancedApp:
             self._log.warning("cochannel_transcription_failed error=%s", e)
             return ""
 
+    def _save_unpasted_transcript(self, text: str, target_name: str, clipboard_ok: bool) -> Optional[str]:
+        """Persist a transcript that could not be injected into the target app.
+
+        The only other live copy is the clipboard, which the user can overwrite
+        at any time (and which may not even hold the text if the copy failed), so
+        append a durable, timestamped record to an on-disk history file. Returns
+        the file path, or None if saving failed.
+        """
+        try:
+            text = (text or "").strip()
+            if not text:
+                return None
+            path = config_dir() / "unpasted_transcripts.jsonl"
+            record = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "target": str(target_name or ""),
+                "clipboard_fallback_ok": bool(clipboard_ok),
+                "chars": len(text),
+                "text": text,
+            }
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            return str(path)
+        except Exception as e:
+            self._log.warning("unpasted_transcript_save_failed error=%s", e)
+            return None
+
     def _perform_transcription(self, audio_data: np.ndarray, cochannel_audio: Optional[np.ndarray] = None) -> str:
         """Perform actual transcription with enhanced error handling and timeout protection.
 
@@ -2870,6 +2897,11 @@ class EnhancedApp:
                         or str(target_context.get("window_title", "") or "").strip()
                         or "target window"
                     )
+                    # Durably persist the transcript whenever it could not be
+                    # injected. The clipboard is the only other copy, and it can
+                    # be overwritten by the user (or lost if the copy failed), so
+                    # keep an unconditional recoverable record on disk.
+                    saved_path = self._save_unpasted_transcript(text, target_name, clipboard_ok)
                     if clipboard_ok:
                         print(
                             f"[INJECT] Focus changed before paste. Transcript copied to clipboard for manual paste in {target_name}."
@@ -2878,11 +2910,14 @@ class EnhancedApp:
                         print(
                             f"[INJECT] Focus changed before paste and clipboard fallback failed. Verify focus and retry in {target_name}."
                         )
+                    if saved_path:
+                        print(f"[INJECT] Transcript saved to history: {saved_path}")
                     self._log.warning(
-                        "inject_failed clipboard_fallback=%s target=%s chars=%d",
+                        "inject_failed clipboard_fallback=%s target=%s chars=%d saved=%s",
                         str(clipboard_ok),
                         target_name,
                         len(text),
+                        str(bool(saved_path)),
                     )
                     if self.visual_indicators_enabled:
                         update_tray_status(
