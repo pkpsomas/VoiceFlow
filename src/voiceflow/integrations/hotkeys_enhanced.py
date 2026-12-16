@@ -77,7 +77,10 @@ class EnhancedPTTHotkeyListener:
         
         # Performance tracking
         self._recording_start_time = 0.0
-        self._max_recording_duration = 300.0  # 5 minutes max
+        # Safety cap on a single push-to-talk hold. Configurable so it matches
+        # the recorder's ring-buffer capacity; the app rotates to a new session
+        # at session_rotation_seconds, well before this limit. Default ~1 hour.
+        self._max_recording_duration = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
 
     def _poll_physical_state_loop(self) -> None:
         """

@@ -141,3 +141,7 @@ nul
 *.token
 *.key
 *_pat_*
+
+# Recovered call transcripts (real call content — never commit)
+call_*_transcript.md
+*_transcript.md

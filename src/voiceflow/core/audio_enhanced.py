@@ -415,8 +415,13 @@ class EnhancedAudioRecorder:
         self.cfg = cfg
         self._stream: Optional[sd.InputStream] = None
         
-        # CRITICAL FIX: Bounded buffer instead of unlimited list
-        max_duration = 300.0  # 5 minutes maximum
+        # CRITICAL FIX: Bounded buffer instead of unlimited list.
+        # Capacity is configurable so long dictations/calls are retained in full
+        # rather than silently overwritten; the app rotates to a new session
+        # before this cap is reached. Default holds just over one hour.
+        # NOTE: a dual-channel ("both") recording keeps TWO rings of this size,
+        # so RAM ≈ max_recording_seconds * sample_rate * 4 bytes * 2.
+        max_duration = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
         self._ring_buffer = BoundedRingBuffer(max_duration, cfg.sample_rate)
         
         # PRE-RECORDING BUFFER: Continuously captures audio to prevent word loss

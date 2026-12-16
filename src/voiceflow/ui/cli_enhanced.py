@@ -645,6 +645,22 @@ class EnhancedApp:
         self._audio_noise_floor = 0.0
         self._live_checkpoint_thread: Optional[threading.Thread] = None
         self._live_checkpoint_stop = threading.Event()
+        # Hourly session rotation: a long recording is held in the ring buffer and,
+        # every `session_rotation_seconds`, the current take is auto-finalized as
+        # one session and a fresh one is started immediately, so nothing is lost
+        # to the ring-buffer wrap. 0/negative disables rotation.
+        self._rotation_thread: Optional[threading.Thread] = None
+        self._rotation_stop = threading.Event()
+        self._rotation_lock = threading.Lock()
+        # Rotation must fire BEFORE the ring buffer fills: the recorder's
+        # duration reading saturates at the ring capacity, so a rotation point
+        # at/above capacity would never be reached and audio would wrap. Keep a
+        # 60s safety margin below the configured capacity.
+        _ring_cap_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
+        _rotation_s = float(getattr(cfg, "session_rotation_seconds", 3600.0))
+        if _rotation_s > 0:
+            _rotation_s = min(_rotation_s, _ring_cap_s - 60.0)
+        self._session_rotation_seconds = _rotation_s
         self._checkpoint_lock = threading.Lock()
         self._checkpoint_next_seconds = max(3.0, float(getattr(cfg, "live_checkpoint_seconds", 10.0)))
         self._checkpoint_last_sample_idx = 0
@@ -1861,6 +1877,66 @@ class EnhancedApp:
                 logger.debug(f"Live checkpoint loop error: {e}")
                 time.sleep(0.25)
 
+    def _start_rotation_monitor(self) -> None:
+        """Watch an active recording and auto-rotate to a new session hourly."""
+        if self._session_rotation_seconds <= 0:
+            return
+        if self._rotation_thread and self._rotation_thread.is_alive():
+            return
+        self._rotation_stop.clear()
+        self._rotation_thread = threading.Thread(
+            target=self._rotation_loop,
+            daemon=True,
+            name="SessionRotation",
+        )
+        self._rotation_thread.start()
+
+    def _stop_rotation_monitor(self) -> None:
+        self._rotation_stop.set()
+
+    def _rotation_loop(self) -> None:
+        """Poll the in-flight recording's duration; rotate when the cap is hit."""
+        interval = self._session_rotation_seconds
+        while self.rec.is_recording() and not self._rotation_stop.is_set():
+            try:
+                if float(self.rec.get_current_duration()) >= interval:
+                    self._rotate_session()
+                    return  # the new recording starts its own rotation monitor
+            except Exception as e:
+                logger.debug(f"Rotation loop error: {e}")
+            # Responsive to stop; 1s granularity is plenty for an hourly cap.
+            self._rotation_stop.wait(1.0)
+
+    def _rotate_session(self) -> None:
+        """Finalize the current take as a session, then start a fresh one.
+
+        stop_recording() submits transcription asynchronously and returns, so
+        the new recording begins with only a brief gap, which the recorder's
+        pre-buffer covers. Guarded by a non-blocking lock so a concurrent user
+        toggle can't drive two rotations at once.
+        """
+        if not self._rotation_lock.acquire(blocking=False):
+            return
+        try:
+            if not self.rec.is_recording() or self._rotation_stop.is_set():
+                return
+            mins = self._session_rotation_seconds / 60.0
+            print(
+                f"[SESSION] Rotating after {mins:.0f} min — finalizing this "
+                f"session and starting a new one"
+            )
+            self._log.info(
+                "session_rotation duration_s=%.1f",
+                float(self.rec.get_current_duration()),
+            )
+            self.stop_recording()
+            self.start_recording()
+        except Exception as e:
+            print(f"[SESSION] Rotation error: {e}")
+            self._log.exception("session_rotation_failed: %s", e)
+        finally:
+            self._rotation_lock.release()
+
     def _stop_audio_visual_monitor(self) -> None:
         self._audio_visual_stop.set()
         if self.visual_indicators_enabled and VISUAL_INDICATORS_AVAILABLE:
@@ -2048,6 +2124,7 @@ class EnhancedApp:
 
                 self.rec.start()
                 self._start_audio_visual_monitor()
+                self._start_rotation_monitor()
                 if getattr(self.cfg, "live_flush_during_hold", False):
                     self._start_live_checkpoint_monitor()
 
@@ -2080,6 +2157,7 @@ class EnhancedApp:
             self._stop_streaming_preview()
             self._stop_audio_visual_monitor()
             self._stop_live_checkpoint_monitor()
+            self._stop_rotation_monitor()
 
             audio = self.rec.stop()
             audio_duration = len(audio) / self.cfg.sample_rate if len(audio) > 0 else 0
@@ -3186,8 +3264,14 @@ def main(argv=None):
         "[MONITOR] Starting idle-aware monitoring for 24/7 operation "
         f"(warn={monitor_memory_warning_mb:.0f}MB, critical={monitor_memory_critical_mb:.0f}MB)..."
     )
+    # A recording may now run up to an hour (with hourly session rotation), and
+    # transcribing a long take takes proportionally longer, so the operation
+    # timeout must cover recording + processing or every long call is falsely
+    # flagged as a hang. Derive it from the configured recording cap.
+    _max_rec_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
+    _operation_timeout = max(120.0, _max_rec_s + 600.0)
     monitor = start_idle_monitoring(
-        operation_timeout=120.0,        # 2 minutes max for active operations
+        operation_timeout=_operation_timeout,   # covers an hour-long take + processing
         memory_warning_mb=monitor_memory_warning_mb,
         memory_critical_mb=monitor_memory_critical_mb,
         check_interval=10.0             # Check every 10 seconds
