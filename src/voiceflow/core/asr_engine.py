@@ -779,6 +779,10 @@ class SonioxBackend(ASRBackend):
     # single blip must not surface as a hard "error" to the user.
     MAX_ATTEMPTS = 3
     RETRY_BACKOFF = 2.0  # seconds, multiplied by attempt index
+    # Uploading a long recording (tens of MB) over a slow link can take a
+    # while; a short write timeout is what turned a slow upload into a lost
+    # transcription. Give the upload plenty of room before giving up.
+    UPLOAD_WRITE_TIMEOUT = 300.0  # seconds for the file-upload body
 
     def transcribe(self, audio: np.ndarray, initial_prompt: Optional[str] = None, beam_size_override: Optional[int] = None, vad_filter_override: Optional[bool] = None) -> TranscriptionResult:
         if not self.is_loaded():
@@ -791,8 +795,9 @@ class SonioxBackend(ASRBackend):
         langs = normalize_language_codes(getattr(self.config, "task_languages", ["en"]))
 
         # Generous, explicit timeouts: a short-ish connect (fail fast, then
-        # retry) with a longer read/write for larger uploads.
-        timeout = httpx.Timeout(connect=15.0, read=90.0, write=90.0, pool=30.0)
+        # retry) with a long write for larger uploads so a slow link does not
+        # abort a big recording mid-upload.
+        timeout = httpx.Timeout(connect=15.0, read=120.0, write=self.UPLOAD_WRITE_TIMEOUT, pool=30.0)
 
         last_exc: Optional[Exception] = None
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
@@ -839,6 +844,37 @@ class SonioxBackend(ASRBackend):
             "Soniox could not be reached after "
             f"{self.MAX_ATTEMPTS} attempts (check your internet connection). "
             f"Last error: {type(last_exc).__name__ if last_exc else 'unknown'}.{location}"
+        ) from last_exc
+
+    def transcribe_from_disk(self, audio: np.ndarray) -> "tuple[str, str]":
+        """Re-transcribe a recording that was previously saved to disk after an
+        upload failure.
+
+        Behaves like ``transcribe`` but never re-saves the audio on failure
+        (the WAV already exists in ``failed_uploads``), so a retry cannot spawn
+        duplicate files. Returns ``(text, language)``; raises on failure so the
+        caller can leave the WAV in place for a later attempt.
+        """
+        if not self.is_loaded():
+            self.load()
+        import httpx
+
+        audio_duration = len(audio) / self.sample_rate
+        langs = normalize_language_codes(getattr(self.config, "task_languages", ["en"]))
+        timeout = httpx.Timeout(connect=15.0, read=180.0, write=self.UPLOAD_WRITE_TIMEOUT, pool=30.0)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                return self._transcribe_once(httpx, audio, langs, timeout, audio_duration)
+            except (httpx.TransportError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt < self.MAX_ATTEMPTS:
+                    time.sleep(self.RETRY_BACKOFF * attempt)
+                    continue
+        raise RuntimeError(
+            f"Soniox retry failed after {self.MAX_ATTEMPTS} attempts: "
+            f"{type(last_exc).__name__ if last_exc else 'unknown'}"
         ) from last_exc
 
     def _transcribe_once(self, httpx, audio, langs, timeout, audio_duration):

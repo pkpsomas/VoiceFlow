@@ -421,7 +421,7 @@ class EnhancedAudioRecorder:
         # before this cap is reached. Default holds just over one hour.
         # NOTE: a dual-channel ("both") recording keeps TWO rings of this size,
         # so RAM ≈ max_recording_seconds * sample_rate * 4 bytes * 2.
-        max_duration = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
+        max_duration = max(60.0, float(getattr(cfg, "max_recording_seconds", 1260.0)))
         self._ring_buffer = BoundedRingBuffer(max_duration, cfg.sample_rate)
         
         # PRE-RECORDING BUFFER: Continuously captures audio to prevent word loss

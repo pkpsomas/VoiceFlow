@@ -656,8 +656,8 @@ class EnhancedApp:
         # duration reading saturates at the ring capacity, so a rotation point
         # at/above capacity would never be reached and audio would wrap. Keep a
         # 60s safety margin below the configured capacity.
-        _ring_cap_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
-        _rotation_s = float(getattr(cfg, "session_rotation_seconds", 3600.0))
+        _ring_cap_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 1260.0)))
+        _rotation_s = float(getattr(cfg, "session_rotation_seconds", 1200.0))
         if _rotation_s > 0:
             _rotation_s = min(_rotation_s, _ring_cap_s - 60.0)
         self._session_rotation_seconds = _rotation_s
@@ -937,11 +937,129 @@ class EnhancedApp:
         self._background_services_started = True
         self._start_daily_learning_guardrail()
         self._start_longrun_housekeeping_thread()
+        self._start_failed_upload_retry()
         self._log.info(
             "background_services_started daily_learning=%s housekeeping=%s",
             bool(getattr(self.cfg, "daily_learning_autorun_enabled", True)),
             bool(getattr(self.cfg, "longrun_housekeeping_enabled", True)),
         )
+
+    def _start_failed_upload_retry(self) -> None:
+        """Re-transcribe recordings parked in ``failed_uploads`` by a previous
+        upload failure, in the background, so a slow network does not
+        permanently cost the user the text.
+
+        Only meaningful for the cloud (Soniox) backend — the local backend
+        never fails to "upload", and only the Soniox backend knows how to retry
+        without re-saving a duplicate WAV. Recovered text is written to
+        ``recovered/<name>.md`` (+ ``recovered_transcripts.jsonl``) and the WAV
+        is moved to ``failed_uploads/recovered/`` so it is not retried forever.
+        """
+        if not bool(getattr(self.cfg, "failed_upload_retry_enabled", True)):
+            return
+        transcriber_pref = str(
+            os.environ.get("VOICEFLOW_TRANSCRIBER", "")
+            or getattr(self.cfg, "asr_backend", "")
+            or "local"
+        ).strip().lower()
+        if transcriber_pref != "soniox":
+            return
+        threading.Thread(
+            target=self._retry_failed_uploads,
+            name="FailedUploadRetry",
+            daemon=True,
+        ).start()
+
+    def _retry_failed_uploads(self) -> None:
+        try:
+            up_dir = config_dir() / "failed_uploads"
+            if not up_dir.is_dir():
+                return
+            wavs = sorted(p for p in up_dir.glob("*.wav"))
+            if not wavs:
+                return
+            backend = getattr(self.asr, "_backend", None)
+            if backend is None or not hasattr(backend, "transcribe_from_disk"):
+                return
+            done_dir = up_dir / "recovered"
+            done_dir.mkdir(exist_ok=True)
+            print(f"[RETRY] {len(wavs)} saved recording(s) in failed_uploads - re-transcribing in background...")
+            for wav in wavs:
+                if bool(getattr(self, "_shutdown_requested", False)):
+                    return
+                try:
+                    audio = self._load_wav_mono_f32(wav)
+                    if audio is None or len(audio) == 0:
+                        wav.replace(done_dir / wav.name)
+                        continue
+                    dur = len(audio) / float(getattr(self.cfg, "sample_rate", 16000))
+                    self._log.info("failed_upload_retry_start file=%s dur=%.1f", wav.name, dur)
+                    text, language = backend.transcribe_from_disk(audio)
+                    text = (text or "").strip()
+                    saved = self._save_recovered_transcript(wav, text, dur, language)
+                    wav.replace(done_dir / wav.name)
+                    if text:
+                        print(f"[RETRY] Recovered {len(text)} chars from {wav.name} -> {saved}")
+                        self._log.info("failed_upload_retry_ok file=%s chars=%d", wav.name, len(text))
+                    else:
+                        self._log.info("failed_upload_retry_empty file=%s", wav.name)
+                except Exception as e:
+                    # Leave this WAV in place to try again on the next launch.
+                    self._log.warning("failed_upload_retry_error file=%s error=%s", wav.name, e)
+                    print(f"[RETRY] Could not re-transcribe {wav.name} yet ({type(e).__name__}); will retry next launch")
+        except Exception as e:
+            self._log.warning("failed_upload_retry_scan_error error=%s", e)
+
+    def _load_wav_mono_f32(self, path) -> Optional[np.ndarray]:
+        """Load a 16-bit PCM WAV as mono float32 in [-1, 1]."""
+        try:
+            import wave as wave_mod
+            with wave_mod.open(str(path), "rb") as w:
+                nch = w.getnchannels()
+                sw = w.getsampwidth()
+                frames = w.readframes(w.getnframes())
+            if sw != 2:
+                self._log.warning("failed_upload_retry_bad_format file=%s sampwidth=%d", getattr(path, "name", path), sw)
+                return None
+            pcm = np.frombuffer(frames, dtype=np.int16)
+            if nch > 1:
+                pcm = pcm.reshape(-1, nch).mean(axis=1)
+            return (pcm.astype(np.float32) / 32768.0)
+        except Exception as e:
+            self._log.warning("failed_upload_retry_load_error file=%s error=%s", getattr(path, "name", path), e)
+            return None
+
+    def _save_recovered_transcript(self, wav, text: str, duration: float, language: str = "") -> Optional[str]:
+        """Persist a recovered transcript durably: a readable markdown file plus
+        a line in recovered_transcripts.jsonl."""
+        try:
+            rec_dir = config_dir() / "recovered"
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            stem = getattr(wav, "stem", "recording")
+            md_path = rec_dir / f"{stem}.md"
+            md_path.write_text(
+                f"# Recovered transcript - {stem}\n\n"
+                f"- Source: `failed_uploads/{getattr(wav, 'name', stem)}` "
+                f"(upload had failed; re-transcribed on startup)\n"
+                f"- Duration: {duration:.0f}s (~{duration/60:.1f} min)\n"
+                f"- Language: {language or 'n/a'} | chars: {len(text)}\n\n"
+                f"---\n\n{text}\n",
+                encoding="utf-8",
+            )
+            jsonl = config_dir() / "recovered_transcripts.jsonl"
+            with open(jsonl, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                    "source": getattr(wav, "name", stem),
+                    "audio_duration": round(float(duration), 2),
+                    "language": language or "",
+                    "chars": len(text),
+                    "text": text,
+                }, ensure_ascii=False) + "\n")
+            return str(md_path)
+        except Exception as e:
+            self._log.warning("recovered_transcript_save_failed file=%s error=%s", getattr(wav, "name", wav), e)
+            return None
 
     def _recommended_soft_gc_threshold_mb(self) -> float:
         """Adaptive threshold used when config keeps soft GC on auto (0)."""
@@ -3268,10 +3386,10 @@ def main(argv=None):
     # transcribing a long take takes proportionally longer, so the operation
     # timeout must cover recording + processing or every long call is falsely
     # flagged as a hang. Derive it from the configured recording cap.
-    _max_rec_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 3660.0)))
+    _max_rec_s = max(60.0, float(getattr(cfg, "max_recording_seconds", 1260.0)))
     _operation_timeout = max(120.0, _max_rec_s + 600.0)
     monitor = start_idle_monitoring(
-        operation_timeout=_operation_timeout,   # covers an hour-long take + processing
+        operation_timeout=_operation_timeout,   # covers a full-length take + processing
         memory_warning_mb=monitor_memory_warning_mb,
         memory_critical_mb=monitor_memory_critical_mb,
         check_interval=10.0             # Check every 10 seconds
